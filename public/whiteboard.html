@@ -220,15 +220,14 @@ const DEF={title:'',trans:'cut',fade:400,hold:0,showText:true,textSize:56,textPo
 const scene=(text,items=[],lang='en-IN')=>({text,items,lang,audio:null,...DEF});
 const norm=s=>Object.assign({},DEF,s);
 let scenes=[scene('विद्या ददाति विनयम्।',[item('Teacher',330,300,380),item('Book',860,300,320)],'sa-IN'),scene('Light removes darkness.',[item('Diya',420,300,340),item('Sun',880,260)])];
-let cur=0,sel=null,t=0,mode='edit',playing=false,last=0,spoken=-1,talking=false,exporting=false,video=null,AC,dest,source,recorder,leadIn=false;
+let cur=0,sel=null,t=0,mode='edit',playing=false,last=0,talking=false,exporting=false,video=null,AC,dest,source,recorder,leadIn=false;
 
 /* Timing: one unit is one path step */
 const units=s=>s.items.reduce((a,i)=>a+ART[i.k].reduce((b,p)=>b+p.pts.length*i.s/260,0),0)+(s.text?Math.max(80,s.text.length*9):0);
 const speed=()=>+$('speed').value;
 const padSec=()=>(+$('scenePad').value||0)/1000;
 const baseDur=s=>units(s)/speed()+1.5+(s.hold||0)/1000+((s.trans&&s.trans!=="cut")?(s.fade||0)/1000:0)+padSec();
-let durOverride=null;
-const durOf=i=>durOverride?durOverride[i]:sceneDur(i);
+const durOf=i=>sceneDur(i);
 const dur=s=>baseDur(s);
 const total=()=>scenes.reduce((a,s,i)=>a+durOf(i),0);
 function locate(){let b=0,i=0;while(i<scenes.length-1&&t>=b+durOf(i))b+=durOf(i++);return{i,b}}
@@ -378,7 +377,7 @@ async function refreshLens(){
  for(let i=0;i<scenes.length;i++){
   const s=scenes[i];
   if(!s.audio)continue;
-  try{vlen[i]=(await AC.decodeAudioData(await s.audio.arrayBuffer())).duration}catch(e){vlen[i]=0}
+  try{audio();vlen[i]=(await AC.decodeAudioData(await s.audio.arrayBuffer())).duration}catch(e){vlen[i]=0}
  }
  resched();
 }
@@ -392,29 +391,45 @@ function sceneDur(i){
  else if(!s.audio&&s.text&&!s.mute)d=Math.max(d,s.text.length*120/sceneRate(s)/1000+.3);
  return d;
 }
-/* Narration schedule: every voice is placed on the same timeline the video
-   uses, so the preview and the exported file line up exactly. */
-let schedList=[],fired=new Set();
-function resched(){
- const off=(+$('audioOffset').value||0)/1000,arr=[];
- let at=0;
+/* The one timeline used by the preview, the recording and the mixed voice
+   track. Scene i's picture starts at starts[i] and its voice is due at
+   lead + starts[i] + delay + offset. If a voice would fall before the first
+   picture, `lead` seconds of black are added in front so it is never cut. */
+function computeTimeline(){
+ const off=(+$('audioOffset').value||0)/1000;
+ const durs=scenes.map((s,i)=>sceneDur(i));
+ const starts=[];let at=0;
+ for(let i=0;i<durs.length;i++){starts.push(at);at+=durs[i]}
+ let lead=0;
  for(let i=0;i<scenes.length;i++){
   const s=scenes[i];
-  if(!s.mute&&(s.audio||s.text))arr.push({i,t:Math.max(0,at+(s.delay||0)/1000+off)});
-  at+=durOf(i);
+  if(s.mute||(!s.audio&&!s.text))continue;
+  lead=Math.max(lead,-(starts[i]+(s.delay||0)/1000+off));
  }
- schedList=arr;
+ const events=[];
+ for(let i=0;i<scenes.length;i++){
+  const s=scenes[i];
+  if(s.mute||(!s.audio&&!s.text))continue;
+  events.push({i,t:lead+starts[i]+(s.delay||0)/1000+off});
+ }
+ return {starts,durs,total:at,lead,events,off};
 }
-function narrateAudio(s,lead){
+/* Narration schedule for the preview, in play-clock seconds. */
+let schedList=[],fired=new Set(),lead=0,pc=0;
+function resched(){
+ const tl=computeTimeline();
+ lead=tl.lead;schedList=tl.events;
+}
+function narrateAudio(s,when){
  audio();$('prog').value=0;
  const id=AC.createBufferSource();sources.add(id);
- const tRef=AC.currentTime;
+ const tRef=AC.currentTime+when;
  AC.decodeAudioData(s.audio.arrayBuffer()).then(buf=>{
   if(!sources.has(id))return;
   id.buffer=buf;id.playbackRate.value=sceneRate(s);
   const g=AC.createGain();g.gain.value=s.mute?0:sceneVol(s);
   id.connect(g);g.connect(AC.destination);if(dest)g.connect(dest);
-  const t0=Math.max(AC.currentTime,tRef+lead);
+  const t0=Math.max(AC.currentTime,tRef);
   const timer=setInterval(()=>{if(sources.has(id))$('prog').value=Math.min(1,(AC.currentTime-t0)/buf.duration)},100);
   id.onended=()=>{clearInterval(timer);sources.delete(id);talking=false;$('prog').value=1};
   talking=true;
@@ -436,7 +451,7 @@ function narrate(s){if(s.audio)narrateAudio(s,0);else narrateTTS(s)}
 function pumpSched(){
  for(const ev of schedList){
   if(fired.has(ev.i))continue;
-  const s=scenes[ev.i],due=ev.t-t;
+  const s=scenes[ev.i],due=ev.t-pc;
   if(s.audio){
    if(due>.4)continue;
    fired.add(ev.i);narrateAudio(s,Math.max(0,due));
@@ -454,49 +469,38 @@ function audio(){if(!AC){AC=new AudioContext();dest=AC.createMediaStreamDestinat
    than the drawing and still keep the two in step.
    A short silent lead-in lets a negative offset play the voice before the
    first picture without cutting it off. */
- async function buildMix(){
-  const sr=44100,off=(+$('audioOffset').value||0)/1000;
-  const decoded=[];
-  for(const s of scenes){
-   if(!s.audio||s.mute){decoded.push(null);continue}
-   decoded.push(await AC.decodeAudioData(await s.audio.arrayBuffer()));
-  }
-  let at=0;const starts=[],durs=[];
-  for(let i=0;i<scenes.length;i++){
-   starts.push(at);
-   const d=sceneDur(i);
-   durs.push(d);at+=d;
-  }
-  durOverride=durs;
-  const total=at;
-  /* If a voice has to come before its picture, hold the video for the same
-     number of seconds at the start so nothing is cut off. */
-  let shift=0,tail=0;
-  for(let i=0;i<scenes.length;i++){
-   const s=scenes[i],buf=decoded[i];
-   if(!buf)continue;
-   const rel=starts[i]+(s.delay||0)/1000+off;
-   shift=Math.max(shift,-rel);
-  }
-  for(let i=0;i<scenes.length;i++){
-   const s=scenes[i],buf=decoded[i];
-   if(!buf)continue;
-   const start=shift+starts[i]+(s.delay||0)/1000+off;
-   tail=Math.max(tail,start+buf.duration/sceneRate(s));
-  }
-  const len=Math.max(shift+total,tail)+1.5;
-  const ctx=new OfflineAudioContext(2,Math.ceil(len*sr),sr);
-  for(let i=0;i<scenes.length;i++){
-   const s=scenes[i],buf=decoded[i];
-   if(!buf)continue;
-   const src=ctx.createBufferSource();src.buffer=buf;src.playbackRate.value=sceneRate(s);
-   const g=ctx.createGain();g.gain.value=sceneVol(s);
-   src.connect(g);g.connect(ctx.destination);
-   src.start(Math.max(0,shift+starts[i]+(s.delay||0)/1000+off));
-  }
-  const rendered=await ctx.startRendering();
-  return {buffer:rendered,total,durs,starts,shift,hasVoice:scenes.some((s,i)=>decoded[i])};
+/* Build one mixed voice track for the whole video, on exactly the timeline
+   the preview and the recording use. */
+async function buildMix(){
+ const sr=44100,off=(+$('audioOffset').value||0)/1000;
+ const decoded=[];
+ for(let i=0;i<scenes.length;i++){
+  const s=scenes[i];
+  if(!s.audio||s.mute){decoded.push(null);continue}
+  const buf=await AC.decodeAudioData(await s.audio.arrayBuffer());
+  decoded.push(buf);vlen[i]=buf.duration;
  }
+ const tl=computeTimeline();
+ let tail=0;
+ for(let i=0;i<scenes.length;i++){
+  const s=scenes[i],buf=decoded[i];
+  if(!buf)continue;
+  const start=tl.lead+tl.starts[i]+(s.delay||0)/1000+off;
+  tail=Math.max(tail,start+buf.duration/sceneRate(s));
+ }
+ const len=Math.max(tl.lead+tl.total,tail)+1.5;
+ const ctx=new OfflineAudioContext(2,Math.ceil(len*sr),sr);
+ for(let i=0;i<scenes.length;i++){
+  const s=scenes[i],buf=decoded[i];
+  if(!buf)continue;
+  const src=ctx.createBufferSource();src.buffer=buf;src.playbackRate.value=sceneRate(s);
+  const g=ctx.createGain();g.gain.value=sceneVol(s);
+  src.connect(g);g.connect(ctx.destination);
+  src.start(Math.max(0,tl.lead+tl.starts[i]+(s.delay||0)/1000+off));
+ }
+ const rendered=await ctx.startRendering();
+ return {buffer:rendered,total:tl.total,durs:tl.durs,starts:tl.starts,lead:tl.lead,hasVoice:scenes.some((s,i)=>decoded[i])};
+}
 /* WAV file from an audio buffer, so the voice can be saved on its own */
 function wav(buffer){
  const n=buffer.length, chn=buffer.numberOfChannels, sr=buffer.sampleRate, dw=44+n*chn*2, buf=new ArrayBuffer(dw), dv=new DataView(buf), wr=(o,s)=>{for(let i=0;i<s.length;i++)dv.setUint8(o+i,s.charCodeAt(i))};
@@ -508,8 +512,15 @@ function wav(buffer){
 }
 
 /* Playback */
-function stop(){playing=false;hush();spoken=-1;leadIn=false;$('play').textContent='Play';if(video){video.stop();video=null}exporting=false;$('exp').disabled=false}
-function play(){if(playing)return stop();if(mode=='edit'||t>=total())t=0;mode='view';playing=true;$('play').textContent='Pause'}
+function stop(){playing=false;hush();leadIn=false;$('play').textContent='Play';if(video){video.stop();video=null}exporting=false;$('exp').disabled=false}
+function alignFired(){fired=new Set();for(const ev of schedList)if(ev.t<=pc+.001)fired.add(ev.i)}
+function play(){
+ if(playing)return stop();
+ resched();
+ if(mode=='edit'||t>=total()){t=0;pc=0;fired.clear()}
+ else{pc=lead+t;alignFired()}
+ leadIn=pc<lead;mode='view';playing=true;$('play').textContent='Pause';
+}
 /* Scene transitions: fade from black, or slide in from the right */
 const ocv=document.createElement('canvas');ocv.width=1280;ocv.height=720;const occ=ocv.getContext('2d');
 let mainCtx=cv.getContext('2d');
@@ -531,11 +542,10 @@ function drawScene(s,done,bob){
 function loop(now){
   const dt=Math.min(.05,(now-last)/1000);last=now;
   if(playing){
-   const{i,b}=locate();
-   if(!exporting)pumpSched();
-    const end=b+durOf(i);
-   t=t+dt;
-   if(t>=total()){t=total();stop();say('Finished.')}
+    pc+=dt;t=Math.min(total(),Math.max(0,pc-lead));
+    if(!exporting)pumpSched();
+    leadIn=pc<lead;
+    if(pc>=lead+total()){t=total();stop();say('Finished.')}
   }
   if(leadIn){mainCtx.fillStyle='#000';mainCtx.fillRect(0,0,1280,720)}
   else if(mode=='edit')render(scenes[cur],1e9,0);
@@ -555,6 +565,7 @@ function show(){
   $('sDelayV').textContent=(s.delay??0)+' ms';$('sVolV').textContent=(s.vol??100)+'%';
   $('scenes').innerHTML='';
   scenes.forEach((s,i)=>{const b=document.createElement('button');b.textContent=`Scene ${i+1}${s.title?' – '+s.title:''}${s.audio?' 🎙':''}${s.mute?' 🔇':''}`;b.className=i==cur?'on':'';b.onclick=()=>{cur=i;show()};$('scenes').append(b)});
+  resched();
 }
 function library(){
  $('lib').innerHTML='';const topic=$('topic').value;
@@ -579,41 +590,42 @@ document.addEventListener('keydown',e=>{if(sel&&(e.key=='Delete'||e.key=='Backsp
 $('text').oninput=e=>{stop();mode='edit';scenes[cur].text=e.target.value};
 $('sample').onclick=()=>{scenes[cur].text=LANGS[scenes[cur].lang][1];show()};
 $('lang').onchange=e=>{const sc=scenes[cur];if(!sc.text||Object.values(LANGS).some(l=>l[1]==sc.text))sc.text=LANGS[e.target.value][1];sc.lang=e.target.value;show()};
-$('add').onclick=()=>{scenes.splice(cur+1,0,scene('',[],scenes[cur].lang));cur++;show()};
-$('del').onclick=()=>{scenes.splice(cur,1);if(!scenes.length)scenes=[scene('')];cur=Math.min(cur,scenes.length-1);show()};
-$('dup').onclick=()=>{const s=scenes[cur];scenes.splice(cur+1,0,{...s,items:s.items.map(i=>({...i})),audio:s.audio,title:s.title?s.title+' copy':''});cur++;show()};
+$('add').onclick=()=>{scenes.splice(cur+1,0,scene('',[],scenes[cur].lang));cur++;show();refreshLens()};
+$('del').onclick=()=>{scenes.splice(cur,1);if(!scenes.length)scenes=[scene('')];cur=Math.min(cur,scenes.length-1);show();refreshLens()};
+$('dup').onclick=()=>{const s=scenes[cur];scenes.splice(cur+1,0,{...s,items:s.items.map(i=>({...i})),audio:s.audio,title:s.title?s.title+' copy':''});cur++;show();refreshLens()};
 $('clearItems').onclick=()=>{scenes[cur].items=[];sel=null;show()};
 /* Edit scene options */
-const sopt=(k,v)=>{scenes[cur][k]=v;render(scenes[cur],1e9,0)};
+const sopt=(k,v)=>{scenes[cur][k]=v;resched();render(scenes[cur],1e9,0)};
 $('sTitle').oninput=e=>{scenes[cur].title=e.target.value;const s=scenes[cur];$('scenes').children[cur].textContent=`Scene ${cur+1}${s.title?' – '+s.title:''}${s.audio?' 🎙':''}${s.mute?' 🔇':''}`};
 $('sTrans').onchange=e=>sopt('trans',e.target.value);
-$('sFade').oninput=e=>{scenes[cur].fade=+e.target.value;$('sFadeV').textContent=(e.target.value/1000).toFixed(1)+' s'};
-$('sHold').oninput=e=>{scenes[cur].hold=+e.target.value;$('sHoldV').textContent=(e.target.value/1000).toFixed(1)+' s'};
+$('sFade').oninput=e=>{scenes[cur].fade=+e.target.value;$('sFadeV').textContent=(e.target.value/1000).toFixed(1)+' s';resched()};
+$('sHold').oninput=e=>{scenes[cur].hold=+e.target.value;$('sHoldV').textContent=(e.target.value/1000).toFixed(1)+' s';resched()};
 $('sShowText').onchange=e=>sopt('showText',e.target.checked);
 $('sTextSize').oninput=e=>{scenes[cur].textSize=+e.target.value;$('sTextSizeV').textContent=e.target.value;render(scenes[cur],1e9,0)};
 $('sTextPos').onchange=e=>sopt('textPos',e.target.value);
 $('sHand').onchange=e=>sopt('hand',e.target.checked);
-$('sRate').oninput=e=>{scenes[cur].rate=+e.target.value;$('sRateV').textContent=(e.target.value/100).toFixed(2)+'x'};
-$('sDelay').oninput=e=>{scenes[cur].delay=+e.target.value;$('sDelayV').textContent=e.target.value+' ms'};
+$('sRate').oninput=e=>{scenes[cur].rate=+e.target.value;$('sRateV').textContent=(e.target.value/100).toFixed(2)+'x';resched()};
+$('sDelay').oninput=e=>{scenes[cur].delay=+e.target.value;$('sDelayV').textContent=e.target.value+' ms';resched()};
 $('sVol').oninput=e=>{scenes[cur].vol=+e.target.value;$('sVolV').textContent=e.target.value+'%'};
-$('sMute').onchange=e=>sopt('mute',e.target.checked);
+$('sMute').onchange=e=>{sopt('mute',e.target.checked);resched()};
 /* Audio and video sync */
-$('audioOffset').oninput=e=>$('audioOffsetV').textContent=e.target.value+' ms';
+$('audioOffset').oninput=e=>{$('audioOffsetV').textContent=e.target.value+' ms';resched()};
 $('voiceVolume').oninput=e=>$('voiceVolumeV').textContent=e.target.value+'%';
-$('scenePad').oninput=e=>$('scenePadV').textContent=(e.target.value/1000).toFixed(1)+' s';
-const move=d=>{const j=cur+d;if(j<0||j>=scenes.length)return;[scenes[cur],scenes[j]]=[scenes[j],scenes[cur]];cur=j;show()};
+$('scenePad').oninput=e=>{$('scenePadV').textContent=(e.target.value/1000).toFixed(1)+' s';resched()};
+$('speed').oninput=()=>resched();
+const move=d=>{const j=cur+d;if(j<0||j>=scenes.length)return;[scenes[cur],scenes[j]]=[scenes[j],scenes[cur]];cur=j;show();refreshLens()};
 $('up').onclick=()=>move(-1);$('down').onclick=()=>move(1);
 $('play').onclick=play;
-$('replay').onclick=()=>{stop();mode='view';t=0;play()};
+$('replay').onclick=()=>{stop();mode='view';t=0;pc=0;fired.clear();play()};
 $('edit').onclick=()=>{cur=mode=='view'?locate().i:cur;show()};
-$('seek').oninput=e=>{stop();mode='view';t=e.target.value/1000*total()};
+$('seek').oninput=e=>{stop();mode='view';resched();t=e.target.value/1000*total();pc=lead+t;alignFired()};
 $('speak').onclick=()=>{stop();voiceNote();narrate(scenes[cur])};
 $('rec').onclick=async()=>{
  if(recorder)return recorder.stop();
  try{
   stop();const s=scenes[cur],st=await navigator.mediaDevices.getUserMedia({audio:true}),parts=[];
   recorder=new MediaRecorder(st);recorder.ondataavailable=e=>parts.push(e.data);
-  recorder.onstop=()=>{s.audio=new Blob(parts,{type:recorder.mimeType});recorder=null;st.getTracks().forEach(x=>x.stop());$('rec').textContent='Record my voice';show()};
+  recorder.onstop=()=>{s.audio=new Blob(parts,{type:recorder.mimeType});recorder=null;st.getTracks().forEach(x=>x.stop());$('rec').textContent='Record my voice';refreshLens();show()};
   recorder.start();$('rec').textContent='Stop recording';
  }catch{say('Microphone access failed. Allow it in your browser and try again.')}
 };
@@ -621,6 +633,7 @@ $('exp').onclick=async()=>{
  if(!window.MediaRecorder||!cv.captureStream)return say('This browser cannot record video. Try Chrome or Edge.');
  stop();exporting=true;$('exp').disabled=true;say('Mixing the voice and the video. Keep this tab open.');
  try{audio();const mix=await buildMix();
+  resched();lead=mix.lead;
   const stream=cv.captureStream(30);
   let src=null;
   if($('withVoice').checked&&mix.buffer&&mix.hasVoice){
@@ -633,22 +646,19 @@ $('exp').onclick=async()=>{
   video.ondataavailable=e=>parts.push(e.data);
   video.onstop=()=>{
    file=new File(parts,'whiteboard.'+(type.includes('mp4')?'mp4':'webm'),{type});
-    voiceFile=mix.hasVoice?wav(mix.buffer):null;
-   durOverride=null;
-    $('dl').disabled=$('share').disabled=false;
-    $('dlVoice').disabled=!voiceFile;$('dlBoth').disabled=!voiceFile;$('shareBoth').disabled=!voiceFile;
-    say(!voiceFile?'Video is ready. No voice track was recorded, so the file has no sound.':
-        $('withVoice').checked?'Video is ready with the voice inside it. You can also save the voice on its own, or save both files together.':
-        'Video is ready without sound. The voice is kept in its own file, so nothing is lost.');
+   voiceFile=mix.hasVoice?wav(mix.buffer):null;
+   $('dl').disabled=$('share').disabled=false;
+   $('dlVoice').disabled=!voiceFile;$('dlBoth').disabled=!voiceFile;$('shareBoth').disabled=!voiceFile;
+   say(!voiceFile?'Video is ready. No voice track was recorded, so the file has no sound.':
+       $('withVoice').checked?'Video is ready with the voice inside it. You can also save the voice on its own, or save both files together.':
+       'Video is ready without sound. The voice is kept in its own file, so nothing is lost.');
   };
   $('dl').disabled=$('share').disabled=true;$('dlVoice').disabled=$('dlBoth').disabled=$('shareBoth').disabled=true;
-   t=0;mode='view';spoken=-1;playing=false;
-   const wait=Math.max(0,mix.shift||0);
-   leadIn=wait>0;
-   video.start();
-   if(src)src.start();
-   if(wait)setTimeout(()=>{leadIn=false;t=0;playing=true;$('play').textContent='Pause'},wait*1000);
-   else{t=0;playing=true;$('play').textContent='Pause'}
+  mode='view';playing=false;
+  pc=0;t=0;fired.clear();leadIn=lead>0;
+  video.start();
+  if(src)src.start();
+  playing=true;$('play').textContent='Pause';
   say('Exporting. Keep this tab open.');
  }catch(e){say('Export failed: '+e.message);exporting=false;$('exp').disabled=false}
 };
@@ -666,8 +676,8 @@ $('shareBoth').onclick=async()=>{
  if(!navigator.canShare||!navigator.canShare({files}))return say('This browser cannot share files. Use "Save video + voice" and upload from your app.');
  try{await navigator.share({files,title:'My whiteboard video and voice'})}catch(e){if(e.name!='AbortError')say('Sharing failed. Save the files and upload them instead.')}
 };
-$('voiceFile').onchange=e=>{const f=e.target.files[0];if(f){scenes[cur].audio=f;show();say('Voice added to this scene.')}e.target.value=''};
-$('noVoice').onclick=()=>{scenes[cur].audio=null;show();say('Voice deleted from this scene.')};
+$('voiceFile').onchange=async e=>{const f=e.target.files[0];if(f){scenes[cur].audio=f;await refreshLens();show();say('Voice added to this scene.')}e.target.value=''};
+$('noVoice').onclick=()=>{scenes[cur].audio=null;vlen[cur]=0;show();say('Voice deleted from this scene.')};
 const toURL=b=>new Promise(done=>{const r=new FileReader();r.onload=()=>done(r.result);r.readAsDataURL(b)});
 $('savep').onclick=async()=>{
  const data=await Promise.all(scenes.map(async s=>({...s,audio:s.audio?await toURL(s.audio):null})));
@@ -679,7 +689,7 @@ $('openp').onchange=async e=>{
    const data=JSON.parse(await f.text());
    const next=await Promise.all(data.map(async s=>({...norm(s),bg:BG[s.bg]?s.bg:'White board',colour:/^#[0-9a-f]{6}$/i.test(s.colour)?s.colour:undefined,text:String(s.text),lang:LANGS[s.lang]?s.lang:'en-IN',items:s.items.map(i=>(need(i.k),item(i.k,+i.x,+i.y,+i.s))),audio:s.audio&&s.audio.startsWith('data:')?await(await fetch(s.audio)).blob():null})));
   if(!next.length)throw 0;
-  scenes=next;cur=0;show();say('Project opened.');
+  scenes=next;cur=0;await refreshLens();show();say('Project opened.');
  }catch{say('That file is not a saved whiteboard project.')}
  e.target.value='';
 };
